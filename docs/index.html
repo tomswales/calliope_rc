@@ -56,8 +56,17 @@ async function connect() {
         log("1. Searching for devices...");
 
         device = await navigator.bluetooth.requestDevice({
-            acceptAllDevices: true,
-            optionalServices: [UART_SERVICE]
+            filters: [
+                { namePrefix: "Calliope" }
+            ],
+            optionalServices: [
+                "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+                "device_information",
+                "battery_service",
+                "e95dd0d0-251d-470a-a062-fa1922dfa9a8",
+                "e95d9882-251d-470a-a062-fa1922dfa9a8",
+                "e95d0753-251d-470a-a062-fa1922dfa9a8"
+            ]
         });
 
         log("2. Selected: " + device.name);
