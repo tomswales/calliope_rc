@@ -46,30 +46,53 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 async function connect() {
+    function log(message) {
+        console.log(message);
+        statusText.textContent = message;
+        output.textContent += message + "\n";
+    }
+
     try {
-        if (!navigator.bluetooth) {
-            throw new Error("Web Bluetooth unavailable");
-        }
+        log("1. Searching for devices...");
 
         device = await navigator.bluetooth.requestDevice({
             acceptAllDevices: true,
             optionalServices: [UART_SERVICE]
         });
 
+        log("2. Selected: " + device.name);
+
         device.addEventListener(
             "gattserverdisconnected",
             onDisconnected
         );
 
-        statusText.textContent = "Connecting...";
+        log("3. Connecting to GATT server...");
 
         server = await device.gatt.connect();
+
+        log("4. GATT connected!");
+
+        log("5. Looking for UART service...");
 
         const service =
             await server.getPrimaryService(UART_SERVICE);
 
+        log("6. UART service found!");
+
+        log("7. Reading characteristics...");
+
         const characteristics =
             await service.getCharacteristics();
+
+        for (const c of characteristics) {
+            log("UUID: " + c.uuid);
+            log("Write: " + c.properties.write);
+            log("WriteWithoutResponse: " +
+                c.properties.writeWithoutResponse);
+            log("Notify: " + c.properties.notify);
+            log("Indicate: " + c.properties.indicate);
+        }
 
         writeChar = characteristics.find(c =>
             c.properties.write ||
@@ -82,8 +105,10 @@ async function connect() {
         );
 
         if (!writeChar || !notifyChar) {
-            throw new Error("UART characteristics missing");
+            throw new Error("Missing UART characteristics");
         }
+
+        log("8. Starting notifications...");
 
         notifyChar.addEventListener(
             "characteristicvaluechanged",
@@ -92,14 +117,10 @@ async function connect() {
 
         await notifyChar.startNotifications();
 
-        statusText.textContent =
-            "Connected to " + (device.name || "Calliope");
+        log("9. Successfully connected!");
 
     } catch (error) {
-        if (device?.gatt.connected) {
-            device.gatt.disconnect();
-        }
-        statusText.textContent = error.message;
+        log("ERROR: " + error.name + ": " + error.message);
         console.error(error);
     }
 }
