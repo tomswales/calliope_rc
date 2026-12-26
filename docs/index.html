@@ -20,6 +20,16 @@
 <h3>Received data</h3>
 <pre id="output"></pre>
 
+<pre id="diagnostics"></pre>
+
+<script>
+document.getElementById("diagnostics").textContent =
+    `Secure context: ${window.isSecureContext}
+Web Bluetooth: ${!!navigator.bluetooth}
+Protocol: ${location.protocol}
+Browser: ${navigator.userAgent}`;
+</script>
+
 <script>
 const UART_SERVICE =
     "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
