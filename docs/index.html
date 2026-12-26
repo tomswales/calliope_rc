@@ -73,10 +73,23 @@ async function connect() {
 
         log("4. GATT connected!");
 
-        log("5. Looking for UART service...");
+        log("5. Discovering services...");
 
-        const service =
-            await server.getPrimaryService(UART_SERVICE);
+        const services = await server.getPrimaryServices();
+
+        log("Found " + services.length + " services");
+
+        for (const s of services) {
+            log("Service: " + s.uuid);
+        }
+
+        const service = services.find(
+            s => s.uuid === UART_SERVICE
+        );
+
+        if (!service) {
+            throw new Error("UART service unavailable");
+        }
 
         log("6. UART service found!");
 
