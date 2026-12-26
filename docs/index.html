@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1">
+    <title>Calliope Bluetooth RC</title>
+</head>
+<body>
+
+<h2>Calliope mini 3</h2>
+
+<button id="connect">Connect</button>
+<button id="disconnect">Disconnect</button>
+
+<p id="status">Disconnected</p>
+
+<input id="message" value="Hello" maxlength="19">
+<button id="send">Send</button>
+
+<h3>Received data</h3>
+<pre id="output"></pre>
+
+<script>
+const UART_SERVICE =
+    "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+
+let device;
+let server;
+let writeChar;
+let notifyChar;
+
+const statusText = document.getElementById("status");
+const output = document.getElementById("output");
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+async function connect() {
+    try {
+        if (!navigator.bluetooth) {
+            throw new Error("Web Bluetooth unavailable");
+        }
+
+        device = await navigator.bluetooth.requestDevice({
+            acceptAllDevices: true,
+            optionalServices: [UART_SERVICE]
+        });
+
+        device.addEventListener(
+            "gattserverdisconnected",
+            onDisconnected
+        );
+
+        statusText.textContent = "Connecting...";
+
+        server = await device.gatt.connect();
+
+        const service =
+            await server.getPrimaryService(UART_SERVICE);
+
+        const characteristics =
+            await service.getCharacteristics();
+
+        writeChar = characteristics.find(c =>
+            c.properties.write ||
+            c.properties.writeWithoutResponse
+        );
+
+        notifyChar = characteristics.find(c =>
+            c.properties.notify ||
+            c.properties.indicate
+        );
+
+        if (!writeChar || !notifyChar) {
+            throw new Error("UART characteristics missing");
+        }
+
+        notifyChar.addEventListener(
+            "characteristicvaluechanged",
+            receiveData
+        );
+
+        await notifyChar.startNotifications();
+
+        statusText.textContent =
+            "Connected to " + (device.name || "Calliope");
+
+    } catch (error) {
+        if (device?.gatt.connected) {
+            device.gatt.disconnect();
+        }
+        statusText.textContent = error.message;
+        console.error(error);
+    }
+}
+
+function receiveData(event) {
+    const value = event.target.value;
+    const text = decoder.decode(value, {stream: true});
+
+    output.textContent += text;
+}
+
+async function sendData() {
+    if (!device?.gatt.connected || !writeChar) {
+        alert("Connect first");
+        return;
+    }
+
+    try {
+        const message =
+            document.getElementById("message").value;
+
+        const data = encoder.encode(message + "\n");
+
+        if (data.length > 20) {
+            throw new Error("Maximum 19 UTF-8 bytes");
+        }
+
+        if (writeChar.properties.write) {
+            await writeChar.writeValueWithResponse(data);
+        } else {
+            await writeChar.writeValueWithoutResponse(data);
+        }
+    } catch (error) {
+        statusText.textContent = error.message;
+    }
+}
+
+function disconnect() {
+    if (device?.gatt.connected) {
+        device.gatt.disconnect();
+    }
+}
+
+function onDisconnected() {
+    statusText.textContent = "Disconnected";
+    writeChar = null;
+    notifyChar = null;
+}
+
+document.getElementById("connect").onclick = connect;
+document.getElementById("disconnect").onclick = disconnect;
+document.getElementById("send").onclick = sendData;
+</script>
+
+</body>
+</html>
