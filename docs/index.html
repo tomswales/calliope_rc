@@ -1,299 +1,538 @@
 <!doctype html>
 <html lang="en">
+
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Calliope mini 3 · Bluetooth console</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;background:#f2f5f6;color:#152f3b;font:16px/1.5 system-ui,sans-serif}
-main{width:min(820px,94%);margin:32px auto}
-header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header{margin-bottom:20px}
-.logo{background:#123747;border-radius:16px;padding:12px;display:grid;grid-template-columns:repeat(5,6px);gap:3px}
-.logo i{height:6px;border-radius:2px;background:#ff976e}
-.logo i.off{background:#375a67}
-h1,h2,p{margin:0}
-h1{font-size:clamp(23px,5vw,32px);letter-spacing:-.04em}
-h2{font-size:18px}
-small,.hint,header p{font-size:14px;color:#496571}
-section,details{padding:20px;border-radius:18px;background:white;border:1px solid #dce5e8;margin:14px 0}
-#status{margin-left:auto;font-size:14px;font-weight:650;background:#e1e9ed;border-radius:24px;padding:6px 12px}
-#status[data-kind=ok]{background:#c9f3e5;color:#005947}
-#status[data-kind=error]{background:#ffdfd3;color:#8f311b}
-#status[data-kind=busy]{background:#ffedc7;color:#714500}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-article{display:flex;flex-direction:column;align-items:flex-start;gap:10px}
-article p{color:#405f6b;font-size:15px;flex:1}
-button,input{font:inherit;border-radius:10px;padding:10px 16px;min-height:44px}
-button{border:none;background:#006859;color:white;font-weight:650;cursor:pointer}
-button:hover:enabled{filter:brightness(.91)}
-button:disabled{opacity:.45;cursor:default}
-#pair{background:#214862}
-#stop,#clear{background:#ebf0f3;color:#234357;font-size:14px}
-#stop{margin-left:auto}
-#guide{font-size:15px;flex:1;min-width:170px}
-.strip{border-top:1px solid #e4eaec;padding-top:14px;margin-top:18px}
-input{border:1px solid #afc1cb;min-width:100px;width:0;flex:1}
-form{margin:12px 0 6px}
-#last{font:600 19px/1.5 monospace;color:#006859;overflow-wrap:anywhere;white-space:pre-wrap}
-.dark{background:#102e3d;color:#fff}
-#clear{margin-left:auto;min-height:32px;padding:5px 12px}
-#log{margin-top:12px;overflow:auto;height:220px;font:14px/1.7 ui-monospace,monospace;overflow-wrap:anywhere;white-space:pre-wrap;color:#d9e8ef}
-time{color:#9cbdcc}
-.rx,.ok{color:#79ebca}.tx{color:#96ccff}.error{color:#ffb48e}
-summary{cursor:pointer;font-weight:600}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
-@media(max-width:550px){main{margin:16px auto}.grid{grid-template-columns:1fr}#status{margin-left:0}section{padding:16px}article button{width:100%}}
-</style>
-</head>
-<body>
-<main>
-<header>
-<div class="logo" aria-hidden="true"></div>
-<div><h1>Calliope mini 3</h1><p>Bluetooth UART console</p></div>
-<span id="status" role="status">Disconnected</span>
-</header>
-<section>
-<div class="grid">
-<article>
-<h2>1 · First-time pairing</h2>
-<p>Press Reset three times quickly. When the pattern appears, select your mini and accept the system pairing request if shown.</p>
-<button id="pair" disabled>Pair device</button>
-</article>
-<article>
-<h2>2 · Normal connection</h2>
-<p>Already paired? Start here. If the pairing pattern is showing, press Reset once. Wait for the heart, then select your mini.</p>
-<button id="connect" disabled>Connect UART</button>
-</article>
-</div>
-<div class="row strip"><div id="guide" aria-live="polite">Checking browser support…</div>
-<button id="stop" disabled>Disconnect</button></div>
-</section>
-<section>
-<h2>Send a message</h2>
-<form class="row" id="form">
-<input id="message" aria-label="Message to send" value="Hello" autocomplete="off" placeholder="Type a message">
-<button id="send" disabled>Send</button>
-</form>
-<div class="hint" id="count"></div>
-<div class="strip"><small>Last received</small><div id="last" aria-live="polite">—</div></div>
-</section>
-<section class="dark">
-<div class="row"><h2>Activity log</h2><button id="clear">Clear</button></div>
-<div id="log" role="log" tabindex="0" aria-label="Bluetooth activity"></div>
-</section>
-<details><summary>Bluetooth diagnostics</summary><pre id="diagnostics"></pre>
-<p class="hint">A successful connection in pairing mode does not confirm a saved bond. Verify access with Connect UART in normal mode. This page sends no firmware commands.</p></details>
-</main>
-<script>
-'use strict';
-const $ = id => document.getElementById(id);
-for (const pixel of '0101011111111110111000100') {
-  const dot = document.createElement('i');
-  if (pixel === '0') dot.className = 'off';
-  document.querySelector('.logo').append(dot);
-}
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calliope mini 3 · Bluetooth connection manager</title>
+  <style>
+    * {
+      box-sizing: border-box
+    }
 
-// Service and characteristic IDs observed on the mini 3.
-const setupService = 'e97dd91d-251d-470a-a062-fa1922dfa9a8';
-const setupEvent = 'e97d3b10-251d-470a-a062-fa1922dfa9a8';
-const uart = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
-const writeID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const receiveID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
-const supported = !!(isSecureContext && navigator.bluetooth?.requestDevice);
-const encoder = new TextEncoder();
-let current = null;
+    body {
+      margin: 0;
+      background: #f2f5f6;
+      color: #152f3b;
+      font: 16px/1.5 system-ui, sans-serif
+    }
 
-function log(text, kind='') {
-  const line = document.createElement('div');
-  const stamp = document.createElement('time');
-  stamp.textContent = new Date().toLocaleTimeString() + '  ';
-  line.className = kind;
-  line.append(stamp, String(text));
-  const box = $('log');
-  box.append(line);
-  if (box.childElementCount > 500) box.firstChild.remove();
-  box.scrollTop = box.scrollHeight;
-}
-function update() {
-  const s = current;
-  $('pair').disabled = $('connect').disabled = !supported || !!s;
-  $('stop').disabled = !s?.device;
-  $('stop').textContent = s?.waiting ? 'Finish setup' : s && !s.ready ? 'Cancel' : 'Disconnect';
-  const n = encoder.encode($('message').value).length;
-  $('count').textContent = n + ' / 19 UTF-8 bytes · A newline is added automatically.';
-  $('send').disabled = !s?.ready || s.busy || !n || n > 19;
-  $('diagnostics').textContent = [
-    'Secure context: ' + isSecureContext, 'Web Bluetooth: ' + !!navigator.bluetooth,
-    'Protocol: ' + location.protocol, 'Device: ' + (s?.device?.name || 'None'),
-    'GATT connected: ' + !!s?.device?.gatt?.connected, 'UART ready: ' + !!s?.ready,
-    'Setup service: ' + setupService, 'UART service: ' + uart,
-    'Write: ' + writeID, 'Receive: ' + receiveID, navigator.userAgent
-  ].join('\n');
-}
-function show(status, guide, kind='') {
-  $('status').textContent = status;
-  $('status').dataset.kind = kind;
-  $('guide').textContent = guide;
-  update();
-}
-const next = 'Press Reset once, wait for the heart, then click Connect UART to verify.';
-function end(s, reason, hint, failed=false) {
-  if (current !== s) return;
-  current = null;
-  clearInterval(s.interval);
-  s.cancel?.();
-  s.receiver?.removeEventListener('characteristicvaluechanged', s.read);
-  if (s.device) {
-    s.device.removeEventListener('gattserverdisconnected', s.lost);
-    s.device.gatt.disconnect();
-  }
-  log(reason, failed ? 'error' : '');
-  show(failed ? 'Stopped' : 'Disconnected', hint, failed ? 'error' : '');
-}
+    main {
+      width: min(820px, 94%);
+      margin: 32px auto
+    }
 
-// Serialize GATT calls and ignore callbacks belonging to a closed session.
-async function step(s, label, action, seconds=20) {
-  if (current !== s) throw new Error('Session closed');
-  log(label);
-  let timer;
-  try {
-    const guard = new Promise((_,reject) => {
-      timer = setTimeout(() => reject(new Error(label + ' timed out')), seconds*1000);
-      s.cancel = () => reject(new Error('Cancelled'));
-    });
-    const result = await Promise.race([action(),guard]);
-    if (current !== s) throw new Error('Session closed');
-    return result;
-  } finally {
-    clearTimeout(timer);
-    s.cancel = null;
-  }
-}
+    header,
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap
+    }
 
-// Reproduce the Bleak test. Read device information without displaying identifiers.
-// Subscribing may trigger OS authentication. Never write to the setup characteristic.
-async function setup(s, server) {
-  show('Pairing', 'Check for a system prompt. Confirm only your own Calliope.', 'busy');
-  try {
-    const info = await step(s,'Discovering device information',()=>server.getPrimaryService('device_information'));
-    const chars = await step(s,'Listing readable characteristics',()=>info.getCharacteristics());
-    for (const c of chars.filter(c=>c.properties.read)) {
-      try {
-        await step(s,'Reading ' + c.uuid.slice(4,8),()=>c.readValue(),60);
-        log('Read succeeded.');
-      } catch (e) {
-        if (current !== s || !server.connected || e.message.includes('timed out')) throw e;
-        log('Read skipped · ' + e.message,'error');
+    header {
+      margin-bottom: 20px
+    }
+
+    .logo {
+      background: #123747;
+      border-radius: 16px;
+      padding: 12px;
+      display: grid;
+      grid-template-columns: repeat(5, 6px);
+      gap: 3px
+    }
+
+    .logo i {
+      height: 6px;
+      border-radius: 2px;
+      background: #ff976e
+    }
+
+    .logo i.off {
+      background: #375a67
+    }
+
+    h1,
+    h2,
+    p {
+      margin: 0
+    }
+
+    h1 {
+      font-size: clamp(23px, 5vw, 32px);
+      letter-spacing: -.04em
+    }
+
+    h2 {
+      font-size: 18px
+    }
+
+    small,
+    .hint,
+    header p {
+      font-size: 14px;
+      color: #496571
+    }
+
+    section,
+    details {
+      padding: 20px;
+      border-radius: 18px;
+      background: white;
+      border: 1px solid #dce5e8;
+      margin: 14px 0
+    }
+
+    #status {
+      margin-left: auto;
+      font-size: 14px;
+      font-weight: 650;
+      background: #e1e9ed;
+      border-radius: 24px;
+      padding: 6px 12px
+    }
+
+    #status[data-kind=ok] {
+      background: #c9f3e5;
+      color: #005947
+    }
+
+    #status[data-kind=error] {
+      background: #ffdfd3;
+      color: #8f311b
+    }
+
+    #status[data-kind=busy] {
+      background: #ffedc7;
+      color: #714500
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px
+    }
+
+    article {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px
+    }
+
+    article p {
+      color: #405f6b;
+      font-size: 15px;
+      flex: 1
+    }
+
+    button,
+    input {
+      font: inherit;
+      border-radius: 10px;
+      padding: 10px 16px;
+      min-height: 44px
+    }
+
+    button {
+      border: none;
+      background: #006859;
+      color: white;
+      font-weight: 650;
+      cursor: pointer
+    }
+
+    button:hover:enabled {
+      filter: brightness(.91)
+    }
+
+    button:disabled {
+      opacity: .45;
+      cursor: default
+    }
+
+    #pair {
+      background: #214862
+    }
+
+    #stop,
+    #clear {
+      background: #ebf0f3;
+      color: #234357;
+      font-size: 14px
+    }
+
+    #stop {
+      margin-left: auto
+    }
+
+    #guide {
+      font-size: 15px;
+      flex: 1;
+      min-width: 170px
+    }
+
+    .strip {
+      border-top: 1px solid #e4eaec;
+      padding-top: 14px;
+      margin-top: 18px
+    }
+
+    input {
+      border: 1px solid #afc1cb;
+      min-width: 100px;
+      width: 0;
+      flex: 1
+    }
+
+    form {
+      margin: 12px 0 6px
+    }
+
+    #last {
+      font: 600 19px/1.5 monospace;
+      color: #006859;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap
+    }
+
+    .dark {
+      background: #102e3d;
+      color: #fff
+    }
+
+    #clear {
+      margin-left: auto;
+      min-height: 32px;
+      padding: 5px 12px
+    }
+
+    #log {
+      margin-top: 12px;
+      overflow: auto;
+      height: 220px;
+      font: 14px/1.7 ui-monospace, monospace;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+      color: #d9e8ef
+    }
+
+    time {
+      color: #9cbdcc
+    }
+
+    .rx,
+    .ok {
+      color: #79ebca
+    }
+
+    .tx {
+      color: #96ccff
+    }
+
+    .error {
+      color: #ffb48e
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 600
+    }
+
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font-size: 13px
+    }
+
+    @media(max-width:550px) {
+      main {
+        margin: 16px auto
+      }
+
+      .grid {
+        grid-template-columns: 1fr
+      }
+
+      #status {
+        margin-left: 0
+      }
+
+      section {
+        padding: 16px
+      }
+
+      article button {
+        width: 100%
       }
     }
-  } catch (e) {
-    if (current !== s || !server.connected || e.message.includes('timed out')) throw e;
-    log('Device information unavailable · ' + e.message,'error');
-  }
-  const service = await step(s,'Finding setup service',()=>server.getPrimaryService(setupService));
-  const event = await step(s,'Finding setup characteristic',()=>service.getCharacteristic(setupEvent));
-  await step(s,'Subscribing to setup notifications',()=>event.startNotifications(),60);
-  log('Subscription active. Waiting for the system prompt, if required.','ok');
-  s.waiting = true;
-  const deadline = Date.now()+30000;
-  function tick() {
-    const left = Math.ceil((deadline-Date.now())/1000);
-    if (current !== s) return;
-    if (left<=0) return end(s,'Setup window closed. Pairing is unverified.',next);
-    show('Setup · '+left+'s','Accept any pairing request for your mini. Then click Finish setup or wait for the countdown.', 'busy');
-  }
-  s.interval = setInterval(tick, 500);
-  tick();
-}
-function receive(s, value) {
-  if (current !== s) return;
-  s.buffer += s.decoder.decode(value,{stream:true});
-  const lines = s.buffer.split('\n');
-  s.buffer = lines.pop();
-  for (const line of lines) {
-    const msg = line.replace(/\r$/, '');
-    $('last').textContent = msg;
-    log('RX ← '+msg,'rx');
-  }
-  if (s.buffer) $('last').textContent = s.buffer;
-  if (s.buffer.length>4096) {
-    log('RX fragment ← '+s.buffer,'rx');
-    s.buffer = '';
-  }
-}
-async function openUART(s,server) {
-  show('Connecting','Discovering UART and enabling incoming messages…','busy');
-  const service = await step(s,'Finding UART service',()=>server.getPrimaryService(uart));
-  s.writer = await step(s,'Finding write characteristic',()=>service.getCharacteristic(writeID));
-  s.receiver = await step(s,'Finding receive characteristic',()=>service.getCharacteristic(receiveID));
-  s.read = e => receive(s,e.target.value);
-  s.receiver.addEventListener('characteristicvaluechanged',s.read);
-  await step(s,'Enabling UART indications',()=>s.receiver.startNotifications(),45);
-  if (current !== s) return;
-  s.ready = true;
-  log('UART ready.','ok');
-  show('UART ready',s.device.name+' · Sending and receiving enabled.','ok');
-}
-async function start(pair) {
-  if (!supported || current) return;
-  const s = current = {pair,buffer:'',decoder:new TextDecoder()};
-  show('Selecting','Choose your Calliope in the browser dialog.','busy');
-  log(pair ? 'Starting pairing setup.' : 'Starting UART connection.');
-  try {
-    const d = await navigator.bluetooth.requestDevice({
-      filters:[{namePrefix:'Calliope'}],
-      optionalServices:pair ? ['device_information',setupService,uart] : [uart]
-    });
-    if (current !== s) return;
-    s.device = d;
-    s.lost = () => end(s,'Device disconnected.',pair ? next : 'Check power and pairing, then reconnect.',!s.waiting);
-    d.addEventListener('gattserverdisconnected',s.lost);
-    show('Connecting',d.name+' · Accept a system pairing request if shown.','busy');
-    const server = await step(s,'Connecting to '+d.name,()=>{
-      const pending = d.gatt.connect();
-      pending.then(g=>{if(current!==s && current?.device!==d) g.disconnect();},()=>{});
-      return pending;
-    },35);
-    log('GATT connected.','ok');
-    if (pair) await setup(s,server);
-    else await openUART(s,server);
-  } catch(e) {
-    if (current !== s) return;
-    if (!s.device && e.name==='NotFoundError') return end(s,'No device selected.','Choose Pair device or Connect UART to try again.');
-    end(s,e.name+' · '+e.message,pair ? 'Check for a system pairing request. If already paired, try Connect UART with the heart showing.' : 'Check that the heart program starts UART. If this Mac or phone is new, run Pair device first.',true);
-  }
-}
-$('form').onsubmit = async e => {
-  e.preventDefault();
-  const s = current;
-  if (!s?.ready || s.busy) return;
-  const msg = $('message').value;
-  const bytes = encoder.encode(msg+'\n');
-  if (!msg || bytes.length>20) return;
-  s.busy = true;
-  update();
-  try {
-    await step(s,'Writing '+bytes.length+' bytes',()=>s.writer.writeValueWithResponse(bytes),12);
-    if (current===s) log('TX → '+msg,'tx');
-  } catch(e) {
-    end(s,'Write failed · '+e.message,'Reconnect before sending again.',true);
-  } finally { s.busy=false; update(); }
-};
-$('pair').onclick = ()=>start(true);
-$('connect').onclick = ()=>start(false);
-$('stop').onclick = ()=>{
-  if (current) end(current,current.waiting ? 'Setup finished. Verify UART access.' : 'Disconnected.',current.pair ? next : 'Click Connect UART to reconnect.');
-};
-$('message').oninput = update;
-$('clear').onclick = ()=>$('log').replaceChildren();
-document.querySelector('details').ontoggle = update;
-window.addEventListener('pagehide',()=>{if(current) end(current,'Session closed.','Reconnect to continue.');});
-if (!isSecureContext) show('HTTPS required','Open the published HTTPS page, for example on GitHub Pages.','error');
-else if (!supported) show('API unavailable','Open the HTTPS page directly in a browser with Web Bluetooth support.','error');
-else show('Disconnected','Close other Bluetooth clients before connecting.');
-log($('guide').textContent);
-</script>
+  </style>
+</head>
+
+<body>
+  <main>
+    <header>
+      <div class="logo" aria-hidden="true"></div>
+      <div>
+        <h1>Calliope mini 3</h1>
+        <p>Bluetooth UART console</p>
+      </div>
+      <span id="status" role="status">Disconnected</span>
+    </header>
+    <section>
+      <div class="grid">
+        <article>
+          <h2>1 · First-time pairing</h2>
+          <p>Press Reset three times quickly. When the pattern appears, select your mini and accept the system pairing
+            request if shown.</p>
+          <button id="pair" disabled>Pair device</button>
+        </article>
+        <article>
+          <h2>2 · Normal connection</h2>
+          <p>Already paired? Start here. If the pairing pattern is showing, press Reset once. Wait for the heart, then
+            select your mini.</p>
+          <button id="connect" disabled>Connect UART</button>
+        </article>
+      </div>
+      <div class="row strip">
+        <div id="guide" aria-live="polite">Checking browser support…</div>
+        <button id="stop" disabled>Disconnect</button>
+      </div>
+    </section>
+    <section>
+      <h2>Send a message</h2>
+      <form class="row" id="form">
+        <input id="message" aria-label="Message to send" value="Hello" autocomplete="off" placeholder="Type a message">
+        <button id="send" disabled>Send</button>
+      </form>
+      <div class="hint" id="count"></div>
+      <div class="strip"><small>Last received</small>
+        <div id="last" aria-live="polite">—</div>
+      </div>
+    </section>
+    <section class="dark">
+      <div class="row">
+        <h2>Activity log</h2><button id="clear">Clear</button>
+      </div>
+      <div id="log" role="log" tabindex="0" aria-label="Bluetooth activity"></div>
+    </section>
+    <details>
+      <summary>Bluetooth diagnostics</summary>
+      <pre id="diagnostics"></pre>
+      <p class="hint">A successful connection in pairing mode does not confirm a saved bond. Verify access with Connect
+        UART in normal mode. This page sends no firmware commands.</p>
+    </details>
+  </main>
+  <script type="text/javascript">
+    'use strict';
+    const $ = id => document.getElementById(id);
+    for (const pixel of '0101011111111110111000100') {
+      const dot = document.createElement('i');
+      if (pixel === '0') dot.className = 'off';
+      document.querySelector('.logo').append(dot);
+    }
+
+    // Service and characteristic IDs observed on the mini 3.
+    const setupService = 'e97dd91d-251d-470a-a062-fa1922dfa9a8';
+    const setupEvent = 'e97d3b10-251d-470a-a062-fa1922dfa9a8';
+    const uart = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const writeID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+    const receiveID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+    const supported = !!(isSecureContext && navigator.bluetooth?.requestDevice);
+    const encoder = new TextEncoder();
+    let current = null;
+
+    function log(text, kind = '') {
+      const line = document.createElement('div');
+      const stamp = document.createElement('time');
+      stamp.textContent = new Date().toLocaleTimeString() + '  ';
+      line.className = kind;
+      line.append(stamp, String(text));
+      const box = $('log');
+      box.append(line);
+      if (box.childElementCount > 500) box.firstChild.remove();
+      box.scrollTop = box.scrollHeight;
+    }
+    function update() {
+      const s = current;
+      $('pair').disabled = $('connect').disabled = !supported || !!s;
+      $('stop').disabled = !s?.device;
+      $('stop').textContent = s?.waiting ? 'Finish setup' : s && !s.ready ? 'Cancel' : 'Disconnect';
+      const n = encoder.encode($('message').value).length;
+      $('count').textContent = n + ' / 19 UTF-8 bytes · A newline is added automatically.';
+      $('send').disabled = !s?.ready || s.busy || !n || n > 19;
+      $('diagnostics').textContent = [
+        'Secure context: ' + isSecureContext, 'Web Bluetooth: ' + !!navigator.bluetooth,
+        'Protocol: ' + location.protocol, 'Device: ' + (s?.device?.name || 'None'),
+        'GATT connected: ' + !!s?.device?.gatt?.connected, 'UART ready: ' + !!s?.ready,
+        'Setup service: ' + setupService, 'UART service: ' + uart,
+        'Write: ' + writeID, 'Receive: ' + receiveID, navigator.userAgent
+      ].join('\n');
+    }
+    function show(status, guide, kind = '') {
+      $('status').textContent = status;
+      $('status').dataset.kind = kind;
+      $('guide').textContent = guide;
+      update();
+    }
+    const next = 'Press Reset once, wait for the heart, then click Connect UART to verify.';
+    function end(s, reason, hint, failed = false) {
+      if (current !== s) return;
+      current = null;
+      clearInterval(s.interval);
+      s.cancel?.();
+      s.receiver?.removeEventListener('characteristicvaluechanged', s.read);
+      if (s.device) {
+        s.device.removeEventListener('gattserverdisconnected', s.lost);
+        s.device.gatt.disconnect();
+      }
+      log(reason, failed ? 'error' : '');
+      show(failed ? 'Stopped' : 'Disconnected', hint, failed ? 'error' : '');
+    }
+
+    // Serialize GATT calls and ignore callbacks belonging to a closed session.
+    async function step(s, label, action, seconds = 20) {
+      if (current !== s) throw new Error('Session closed');
+      log(label);
+      let timer;
+      try {
+        const guard = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(label + ' timed out')), seconds * 1000);
+          s.cancel = () => reject(new Error('Cancelled'));
+        });
+        const result = await Promise.race([action(), guard]);
+        if (current !== s) throw new Error('Session closed');
+        return result;
+      } finally {
+        clearTimeout(timer);
+        s.cancel = null;
+      }
+    }
+
+    // Reproduce the Bleak test. Read device information without displaying identifiers.
+    // Subscribing may trigger OS authentication. Never write to the setup characteristic.
+    async function setup(s, server) {
+      show('Pairing', 'Check for a system prompt. Confirm only your own Calliope.', 'busy');
+      try {
+        const info = await step(s, 'Discovering device information', () => server.getPrimaryService('device_information'));
+        const chars = await step(s, 'Listing readable characteristics', () => info.getCharacteristics());
+        for (const c of chars.filter(c => c.properties.read)) {
+          try {
+            await step(s, 'Reading ' + c.uuid.slice(4, 8), () => c.readValue(), 60);
+            log('Read succeeded.');
+          } catch (e) {
+            if (current !== s || !server.connected || e.message.includes('timed out')) throw e;
+            log('Read skipped · ' + e.message, 'error');
+          }
+        }
+      } catch (e) {
+        if (current !== s || !server.connected || e.message.includes('timed out')) throw e;
+        log('Device information unavailable · ' + e.message, 'error');
+      }
+      const service = await step(s, 'Finding setup service', () => server.getPrimaryService(setupService));
+      const event = await step(s, 'Finding setup characteristic', () => service.getCharacteristic(setupEvent));
+      await step(s, 'Subscribing to setup notifications', () => event.startNotifications(), 60);
+      log('Subscription active. Waiting for the system prompt, if required.', 'ok');
+      s.waiting = true;
+      const deadline = Date.now() + 30000;
+      function tick() {
+        const left = Math.ceil((deadline - Date.now()) / 1000);
+        if (current !== s) return;
+        if (left <= 0) return end(s, 'Setup window closed. Pairing is unverified.', next);
+        show('Setup · ' + left + 's', 'Accept any pairing request for your mini. Then click Finish setup or wait for the countdown.', 'busy');
+      }
+      s.interval = setInterval(tick, 500);
+      tick();
+    }
+    function receive(s, value) {
+      if (current !== s) return;
+      s.buffer += s.decoder.decode(value, { stream: true });
+      const lines = s.buffer.split('\n');
+      s.buffer = lines.pop();
+      for (const line of lines) {
+        const msg = line.replace(/\r$/, '');
+        $('last').textContent = msg;
+        log('RX ← ' + msg, 'rx');
+      }
+      if (s.buffer) $('last').textContent = s.buffer;
+      if (s.buffer.length > 4096) {
+        log('RX fragment ← ' + s.buffer, 'rx');
+        s.buffer = '';
+      }
+    }
+    async function openUART(s, server) {
+      show('Connecting', 'Discovering UART and enabling incoming messages…', 'busy');
+      const service = await step(s, 'Finding UART service', () => server.getPrimaryService(uart));
+      s.writer = await step(s, 'Finding write characteristic', () => service.getCharacteristic(writeID));
+      s.receiver = await step(s, 'Finding receive characteristic', () => service.getCharacteristic(receiveID));
+      s.read = e => receive(s, e.target.value);
+      s.receiver.addEventListener('characteristicvaluechanged', s.read);
+      await step(s, 'Enabling UART indications', () => s.receiver.startNotifications(), 45);
+      if (current !== s) return;
+      s.ready = true;
+      log('UART ready.', 'ok');
+      show('UART ready', s.device.name + ' · Sending and receiving enabled.', 'ok');
+    }
+    async function start(pair) {
+      if (!supported || current) return;
+      const s = current = { pair, buffer: '', decoder: new TextDecoder() };
+      show('Selecting', 'Choose your Calliope in the browser dialog.', 'busy');
+      log(pair ? 'Starting pairing setup.' : 'Starting UART connection.');
+      try {
+        const d = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'Calliope' }],
+          optionalServices: pair ? ['device_information', setupService, uart] : [uart]
+        });
+        if (current !== s) return;
+        s.device = d;
+        s.lost = () => end(s, 'Device disconnected.', pair ? next : 'Check power and pairing, then reconnect.', !s.waiting);
+        d.addEventListener('gattserverdisconnected', s.lost);
+        show('Connecting', d.name + ' · Accept a system pairing request if shown.', 'busy');
+        const server = await step(s, 'Connecting to ' + d.name, () => {
+          const pending = d.gatt.connect();
+          pending.then(g => { if (current !== s && current?.device !== d) g.disconnect(); }, () => { });
+          return pending;
+        }, 35);
+        log('GATT connected.', 'ok');
+        if (pair) await setup(s, server);
+        else await openUART(s, server);
+      } catch (e) {
+        if (current !== s) return;
+        if (!s.device && e.name === 'NotFoundError') return end(s, 'No device selected.', 'Choose Pair device or Connect UART to try again.');
+        end(s, e.name + ' · ' + e.message, pair ? 'Check for a system pairing request. If already paired, try Connect UART with the heart showing.' : 'Check that the heart program starts UART. If this Mac or phone is new, run Pair device first.', true);
+      }
+    }
+    $('form').onsubmit = async e => {
+      e.preventDefault();
+      const s = current;
+      if (!s?.ready || s.busy) return;
+      const msg = $('message').value;
+      const bytes = encoder.encode(msg + '\n');
+      if (!msg || bytes.length > 20) return;
+      s.busy = true;
+      update();
+      try {
+        await step(s, 'Writing ' + bytes.length + ' bytes', () => s.writer.writeValueWithResponse(bytes), 12);
+        if (current === s) log('TX → ' + msg, 'tx');
+      } catch (e) {
+        end(s, 'Write failed · ' + e.message, 'Reconnect before sending again.', true);
+      } finally { s.busy = false; update(); }
+    };
+    $('pair').onclick = () => start(true);
+    $('connect').onclick = () => start(false);
+    $('stop').onclick = () => {
+      if (current) end(current, current.waiting ? 'Setup finished. Verify UART access.' : 'Disconnected.', current.pair ? next : 'Click Connect UART to reconnect.');
+    };
+    $('message').oninput = update;
+    $('clear').onclick = () => $('log').replaceChildren();
+    document.querySelector('details').ontoggle = update;
+    window.addEventListener('pagehide', () => { if (current) end(current, 'Session closed.', 'Reconnect to continue.'); });
+    if (!isSecureContext) show('HTTPS required', 'Open the published HTTPS page, for example on GitHub Pages.', 'error');
+    else if (!supported) show('API unavailable', 'Open the HTTPS page directly in a browser with Web Bluetooth support.', 'error');
+    else show('Disconnected', 'Close other Bluetooth clients before connecting.');
+    log($('guide').textContent);
+  </script>
 </body>
+
 </html>
