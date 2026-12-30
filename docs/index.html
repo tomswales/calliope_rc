@@ -127,8 +127,7 @@
       flex: 1
     }
 
-    button,
-    input {
+    button {
       font: inherit;
       border-radius: 10px;
       padding: 10px 16px;
@@ -179,15 +178,28 @@
       margin-top: 18px
     }
 
-    input {
-      border: 1px solid #afc1cb;
-      min-width: 100px;
-      width: 0;
-      flex: 1
+    .direction-pad {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      width: min(100%, 360px);
+      margin: 14px 0 8px;
+      touch-action: none;
+      user-select: none
     }
 
-    form {
-      margin: 12px 0 6px
+    .direction-pad button {
+      min-height: 64px;
+      padding: 8px;
+      font-size: 15px
+    }
+
+    .direction-pad button[data-command="STOP"] {
+      background: #a12c23
+    }
+
+    .direction-pad button:active:enabled {
+      filter: brightness(.8)
     }
 
     #last {
@@ -290,7 +302,7 @@
         </article>
         <article>
           <h2>2 · Normal connection</h2>
-          <p>Already paired? Start here. If the pairing pattern is showing, press Reset once. Wait for the heart, then
+          <p>Already paired? Start here. If the pairing pattern is showing, press Reset once. Wait for your program to start (the supplied program shows a smiley), then
             select your mini.</p>
           <button id="connect" disabled>Connect UART</button>
         </article>
@@ -301,12 +313,19 @@
       </div>
     </section>
     <section>
-      <h2>Send a message</h2>
-      <form class="row" id="form">
-        <input id="message" aria-label="Message to send" value="Hello" autocomplete="off" placeholder="Type a message">
-        <button id="send" disabled>Send</button>
-      </form>
-      <div class="hint" id="count"></div>
+      <h2>Drive controls</h2>
+      <div class="direction-pad" role="group" aria-label="Drive controls">
+        <button type="button" data-command="FWDLEFT" disabled>↖<br>Forward left</button>
+        <button type="button" data-command="FWD" disabled>↑<br>Forward</button>
+        <button type="button" data-command="FWDRIGHT" disabled>↗<br>Forward right</button>
+        <button type="button" data-command="LEFT" disabled>←<br>Left</button>
+        <button type="button" data-command="STOP" disabled>Stop</button>
+        <button type="button" data-command="RIGHT" disabled>→<br>Right</button>
+        <span aria-hidden="true"></span>
+        <button type="button" data-command="BACK" disabled>↓<br>Reverse</button>
+        <span aria-hidden="true"></span>
+      </div>
+      <div class="hint">Click a direction to send its command. Click Stop to stop.</div>
       <div class="strip"><small>Last received</small>
         <div id="last" aria-live="polite">—</div>
       </div>
@@ -341,6 +360,7 @@
     const receiveID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
     const supported = !!(isSecureContext && navigator.bluetooth?.requestDevice);
     const encoder = new TextEncoder();
+    const driveButtons = document.querySelectorAll('.direction-pad button');
     let current = null;
 
     function log(text, kind = '') {
@@ -359,9 +379,9 @@
       $('pair').disabled = $('connect').disabled = !supported || !!s;
       $('stop').disabled = !s?.device;
       $('stop').textContent = s?.waiting ? 'Finish setup' : s && !s.ready ? 'Cancel' : 'Disconnect';
-      const n = encoder.encode($('message').value).length;
-      $('count').textContent = n + ' / 19 UTF-8 bytes · A newline is added automatically.';
-      $('send').disabled = !s?.ready || s.busy || !n || n > 19;
+      for (const button of driveButtons) {
+        button.disabled = !s?.ready || (s.busy && button.dataset.command !== 'STOP');
+      }
       $('diagnostics').textContent = [
         'Secure context: ' + isSecureContext, 'Web Bluetooth: ' + !!navigator.bluetooth,
         'Protocol: ' + location.protocol, 'Device: ' + (s?.device?.name || 'None'),
@@ -376,10 +396,11 @@
       $('guide').textContent = guide;
       update();
     }
-    const next = 'Press Reset once, wait for the heart, then click Connect UART to verify.';
+    const next = 'Press Reset once, wait for your program to start, then click Connect UART to verify.';
     function end(s, reason, hint, failed = false) {
       if (current !== s) return;
       current = null;
+      s.commands = [];
       clearInterval(s.interval);
       s.cancel?.();
       s.receiver?.removeEventListener('characteristicvaluechanged', s.read);
@@ -500,31 +521,37 @@
       } catch (e) {
         if (current !== s) return;
         if (!s.device && e.name === 'NotFoundError') return end(s, 'No device selected.', 'Choose Pair device or Connect UART to try again.');
-        end(s, e.name + ' · ' + e.message, pair ? 'Check for a system pairing request. If already paired, try Connect UART with the heart showing.' : 'Check that the heart program starts UART. If this Mac or phone is new, run Pair device first.', true);
+        end(s, e.name + ' · ' + e.message, pair ? 'Check for a system pairing request. If already paired, reset and try Connect UART after your program starts.' : 'Check that your program is running and starts UART. If this Mac or phone is new, run Pair device first.', true);
       }
     }
-    $('form').onsubmit = async e => {
-      e.preventDefault();
+    // GATT writes are serialized; STOP remains available while a write is in flight.
+    async function sendCommand(command) {
       const s = current;
-      if (!s?.ready || s.busy) return;
-      const msg = $('message').value;
-      const bytes = encoder.encode(msg + '\n');
-      if (!msg || bytes.length > 20) return;
+      if (!s?.ready) return;
+      s.commands ||= [];
+      s.commands.push(command);
+      if (s.busy) return;
       s.busy = true;
       update();
       try {
-        await step(s, 'Writing ' + bytes.length + ' bytes', () => s.writer.writeValueWithResponse(bytes), 12);
-        if (current === s) log('TX → ' + msg, 'tx');
+        while (current === s && s.commands.length) {
+          const nextCommand = s.commands.shift();
+          const bytes = encoder.encode(nextCommand + '\n');
+          await step(s, 'Writing ' + nextCommand, () => s.writer.writeValueWithResponse(bytes), 12);
+          if (current === s) log('TX → ' + nextCommand, 'tx');
+        }
       } catch (e) {
         end(s, 'Write failed · ' + e.message, 'Reconnect before sending again.', true);
       } finally { s.busy = false; update(); }
-    };
+    }
+    for (const button of driveButtons) {
+      button.addEventListener('click', () => sendCommand(button.dataset.command));
+    }
     $('pair').onclick = () => start(true);
     $('connect').onclick = () => start(false);
     $('stop').onclick = () => {
       if (current) end(current, current.waiting ? 'Setup finished. Verify UART access.' : 'Disconnected.', current.pair ? next : 'Click Connect UART to reconnect.');
     };
-    $('message').oninput = update;
     $('clear').onclick = () => $('log').replaceChildren();
     document.querySelector('details').ontoggle = update;
     window.addEventListener('pagehide', () => { if (current) end(current, 'Session closed.', 'Reconnect to continue.'); });
