@@ -178,6 +178,21 @@
       margin-top: 18px
     }
 
+    .map-canvas {
+      display: block;
+      width: min(100%, 600px);
+      height: auto;
+      margin: 14px 0;
+      border: 1px solid #b8cbd0;
+      image-rendering: pixelated
+    }
+
+    .map-settings { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 12px }
+    .map-settings label { font-size: 14px; color: #405f6b }
+    .map-settings input { display: block; width: 100px; padding: 7px; font: inherit; border: 1px solid #a9bec5; border-radius: 6px }
+    .map-key { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; color: #405f6b }
+    .map-key span::before { content: ''; display: inline-block; width: 12px; height: 12px; margin-right: 5px; background: var(--key); vertical-align: middle }
+
     .direction-pad {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -313,6 +328,20 @@
       </div>
     </section>
     <section>
+      <h2>Estimated map</h2>
+      <p class="hint">50 × 50 cells, each 20 × 20 cm. The robot starts in the center facing up; the map covers 10 × 10 m.</p>
+      <canvas id="map" class="map-canvas" width="600" height="600" role="img" aria-label="Estimated robot and obstacle probability map"></canvas>
+      <div class="map-key"><span style="--key:#e8edef">Unknown</span><span style="--key:#b2dbc9">More likely clear</span><span style="--key:#d45c4f">More likely occupied</span><span style="--key:#2460dc">Robot probability</span></div>
+      <p class="hint">Stronger color means greater confidence. Blue squares overlay the obstacle colors; a larger blue square means a higher robot probability. Sonar updates only its four narrow rays.</p>
+      <div class="map-settings">
+        <label>Speed (cm/s)<input id="map-speed" type="number" min="1" max="300" value="20"></label>
+        <label>Turn rate (°/s)<input id="map-turn" type="number" min="1" max="720" value="90"></label>
+        <button id="map-reset" type="button">Reset map</button>
+      </div>
+      <p class="hint">Calibrate these estimates for your robot. Forward/reverse are treated as straight travel, left/right as turns, and half-left/right as forward curves. Movement is estimated until the next command or disconnect; no wheel feedback is available. The scan assumes four accurate quarter-turns; a zero reading is treated as no echo within 3 m, although it may also indicate a sensor error.</p>
+      <p id="map-status" class="hint" aria-live="polite">Ready for a scan.</p>
+    </section>
+    <section>
       <h2>Drive controls</h2>
       <div class="direction-pad" role="group" aria-label="Drive controls">
         <button type="button" data-command="HALFLEFT" disabled>↖<br>Half left</button>
@@ -343,9 +372,10 @@
       <summary>Bluetooth diagnostics</summary>
       <pre id="diagnostics"></pre>
       <p class="hint">A successful connection in pairing mode does not confirm a saved bond. Verify access with Connect
-        UART in normal mode. This page sends no firmware commands.</p>
+        UART in normal mode.</p>
     </details>
   </main>
+  <script src="map.js"></script>
   <script type="text/javascript">
     'use strict';
     const $ = id => document.getElementById(id);
@@ -365,6 +395,89 @@
     const encoder = new TextEncoder();
     const driveButtons = document.querySelectorAll('.direction-pad button');
     let current = null;
+    let probabilityMap = new ProbabilityMap();
+    const mapContext = $('map').getContext('2d');
+
+    function drawMap() {
+      const size = 12;
+      for (let r = 0; r < 50; r++) for (let c = 0; c < 50; c++) {
+        const occupancy = probabilityMap.obstacles[r][c];
+        const strength = Math.min(1, Math.abs(occupancy - 0.5) * 2);
+        const target = occupancy >= 0.5 ? [212, 92, 79] : [122, 193, 159];
+        const base = [232, 237, 239];
+        const color = base.map((n, i) => Math.round(n + (target[i] - n) * strength));
+        mapContext.fillStyle = `rgb(${color.join(',')})`;
+        mapContext.fillRect(c * size, r * size, size, size);
+        mapContext.strokeStyle = 'rgba(80, 110, 120, .18)';
+        mapContext.strokeRect(c * size + 0.5, r * size + 0.5, size, size);
+        const robot = probabilityMap.robot[r][c];
+        if (robot > 0.00001) {
+          const width = Math.max(1, size * Math.sqrt(robot));
+          mapContext.fillStyle = `rgba(36, 96, 220, ${Math.min(1, 0.35 + Math.sqrt(robot))})`;
+          mapContext.fillRect(c * size + (size - width) / 2, r * size + (size - width) / 2, width, width);
+        }
+      }
+    }
+    function setting(id, fallback, max) {
+      const n = Number($(id).value);
+      return Number.isFinite(n) && n > 0 ? Math.min(max, n) : fallback;
+    }
+    // Integrate elapsed drive time in short steps. It is only an estimate: UART
+    // acknowledges a write, not the wheels' actual speed or a completed turn.
+    function advanceMotion(s) {
+      const now = performance.now();
+      if (!s.motionTime) { s.motionTime = now; return; }
+      let elapsed = Math.max(0, (now - s.motionTime) / 1000);
+      s.motionTime = now;
+      if (!s.motion) return;
+      while (elapsed > 0) {
+        const dt = Math.min(elapsed, 0.25);
+        probabilityMap.move(s.motion, dt, setting('map-speed', 20, 300), setting('map-turn', 90, 720));
+        elapsed -= dt;
+      }
+      drawMap();
+    }
+    function armScanTimeout(s) {
+      clearTimeout(s.scanTimeout);
+      s.scanTimeout = setTimeout(() => {
+        s.scanning = false; s.scan = null;
+        $('map-status').textContent = 'Scan timed out; incomplete data ignored.';
+        update();
+      }, 15000);
+    }
+    function scanMessage(s, msg) {
+      if (msg === 'SCANNING') {
+        s.scan = [null, null, null, null];
+        s.scanning = true;
+        armScanTimeout(s);
+        $('map-status').textContent = 'Receiving scan…';
+        update();
+      } else if (msg === 'ENDSCAN' && s.scanning) {
+        clearTimeout(s.scanTimeout);
+        if (s.scan && s.scan.every(n => n !== null)) {
+          probabilityMap.scan(s.scan);
+          probabilityMap.finishScan();
+          drawMap();
+          $('map-status').textContent = 'Scan applied: front, right, rear and left.';
+        } else $('map-status').textContent = 'Incomplete scan ignored.';
+        s.scan = null;
+        s.scanning = false;
+        update();
+      } else if (s.scan) {
+        const match = /^([0-3]):\s*(\d+)$/.exec(msg);
+        if (match && Number(match[2]) <= 300) s.scan[Number(match[1])] = Number(match[2]);
+      }
+    }
+    drawMap();
+    $('map-reset').onclick = () => {
+      if (current) advanceMotion(current);
+      probabilityMap = new ProbabilityMap();
+      drawMap();
+      $('map-status').textContent = 'Map reset; robot is centered facing up.';
+    };
+    for (const id of ['map-speed', 'map-turn']) $(id).addEventListener('focus', () => {
+      if (current) advanceMotion(current);
+    });
 
     function log(text, kind = '') {
       const line = document.createElement('div');
@@ -383,8 +496,9 @@
       $('stop').disabled = !s?.device;
       $('stop').textContent = s?.waiting ? 'Finish setup' : s && !s.ready ? 'Cancel' : 'Disconnect';
       for (const button of driveButtons) {
-        button.disabled = !s?.ready || (s.busy && button.dataset.command !== 'STOP');
+        button.disabled = !s?.ready || ((s.busy || s.scanning) && button.dataset.command !== 'STOP');
       }
+      $('map-reset').disabled = !!s?.scanning;
       $('diagnostics').textContent = [
         'Secure context: ' + isSecureContext, 'Web Bluetooth: ' + !!navigator.bluetooth,
         'Protocol: ' + location.protocol, 'Device: ' + (s?.device?.name || 'None'),
@@ -402,7 +516,10 @@
     const next = 'Press Reset once, wait for your program to start, then click Connect UART to verify.';
     function end(s, reason, hint, failed = false) {
       if (current !== s) return;
+      advanceMotion(s);
       current = null;
+      clearTimeout(s.scanTimeout);
+      clearInterval(s.motionTimer);
       s.commands = [];
       clearInterval(s.interval);
       s.cancel?.();
@@ -478,6 +595,7 @@
         const msg = line.replace(/\r$/, '');
         $('last').textContent = msg;
         log('RX ← ' + msg, 'rx');
+        scanMessage(s, msg);
       }
       if (s.buffer) $('last').textContent = s.buffer;
       if (s.buffer.length > 4096) {
@@ -495,6 +613,8 @@
       await step(s, 'Enabling UART indications', () => s.receiver.startNotifications(), 45);
       if (current !== s) return;
       s.ready = true;
+      s.motionTime = performance.now();
+      s.motionTimer = setInterval(() => { if (current === s) advanceMotion(s); }, 250);
       log('UART ready.', 'ok');
       show('UART ready', s.device.name + ' · Sending and receiving enabled.', 'ok');
     }
@@ -532,6 +652,8 @@
       const s = current;
       if (!s?.ready) return;
       s.commands ||= [];
+      // Stop before a scan so its first reading is taken while stationary.
+      if (command === 'SCAN') s.commands.push('STOP');
       s.commands.push(command);
       if (s.busy) return;
       s.busy = true;
@@ -540,8 +662,19 @@
         while (current === s && s.commands.length) {
           const nextCommand = s.commands.shift();
           const bytes = encoder.encode(nextCommand + '\n');
+          // Notifications may arrive before the write promise resolves.
+          if (nextCommand === 'SCAN') {
+            s.scanning = true;
+            $('map-status').textContent = 'Waiting for scan…';
+            armScanTimeout(s);
+            update();
+          }
           await step(s, 'Writing ' + nextCommand, () => s.writer.writeValueWithResponse(bytes), 12);
-          if (current === s) log('TX → ' + nextCommand, 'tx');
+          if (current === s) {
+            advanceMotion(s);
+            s.motion = ['FWD', 'BACK', 'LEFT', 'RIGHT', 'HALFLEFT', 'HALFRIGHT'].includes(nextCommand) ? nextCommand : null;
+            log('TX → ' + nextCommand, 'tx');
+          }
         }
       } catch (e) {
         end(s, 'Write failed · ' + e.message, 'Reconnect before sending again.', true);
