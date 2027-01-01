@@ -330,11 +330,12 @@
       <p class="hint">50 × 50 cells, each 20 × 20 cm. The robot starts in the center facing up; the map covers 10 × 10 m.</p>
       <canvas id="map" class="map-canvas" width="600" height="600" role="img" aria-label="Estimated robot and obstacle probability map"></canvas>
       <div class="map-key"><span style="--key:#e8edef">Unknown</span><span style="--key:#b2dbc9">More likely clear</span><span style="--key:#d45c4f">More likely occupied</span><span style="--key:#2460dc">Robot probability</span></div>
-      <p class="hint">Stronger color means greater confidence. Blue squares overlay the obstacle colors; a larger blue square means a higher robot probability. Sonar updates only its four narrow rays.</p>
+      <p class="hint">Stronger color means greater confidence. Blue squares overlay the obstacle colors; a larger blue square means a higher robot probability. The outline marks the most likely cell. Sonar updates only its four narrow rays.</p>
       <div class="map-settings">
         <button id="map-reset" type="button">Reset map</button>
       </div>
       <p class="hint">Each forward or reverse command is estimated as 20 cm; left and right as 90° turns, and half-left and half-right as 45° turns. Each command adds uncertainty; no wheel feedback is available. The scan assumes four accurate quarter-turns; a zero reading is treated as no echo within 3 m, although it may also indicate a sensor error.</p>
+      <p id="map-position" class="hint" aria-live="polite"></p>
       <p id="map-status" class="hint" aria-live="polite">Ready for a scan.</p>
     </section>
     <section>
@@ -371,7 +372,7 @@
         UART in normal mode.</p>
     </details>
   </main>
-  <script src="map.js"></script>
+  <script src="map.js?v=2"></script>
   <script type="text/javascript">
     'use strict';
     const $ = id => document.getElementById(id);
@@ -396,6 +397,7 @@
 
     function drawMap() {
       const size = 12;
+      let bestRow = 0, bestCol = 0, bestProbability = -1;
       for (let r = 0; r < 50; r++) for (let c = 0; c < 50; c++) {
         const occupancy = probabilityMap.obstacles[r][c];
         const strength = Math.min(1, Math.abs(occupancy - 0.5) * 2);
@@ -407,12 +409,24 @@
         mapContext.strokeStyle = 'rgba(80, 110, 120, .18)';
         mapContext.strokeRect(c * size + 0.5, r * size + 0.5, size, size);
         const robot = probabilityMap.robot[r][c];
+        if (robot > bestProbability) {
+          bestProbability = robot; bestRow = r; bestCol = c;
+        }
         if (robot > 0.00001) {
           const width = Math.max(1, size * Math.sqrt(robot));
           mapContext.fillStyle = `rgba(36, 96, 220, ${Math.min(1, 0.35 + Math.sqrt(robot))})`;
           mapContext.fillRect(c * size + (size - width) / 2, r * size + (size - width) / 2, width, width);
         }
       }
+      // Keep the most likely cell visible even when uncertainty spreads the
+      // blue probability across many small squares. This outline is a marker,
+      // not a claim that the robot is certainly in that cell.
+      mapContext.strokeStyle = '#1648b5';
+      mapContext.lineWidth = 2;
+      mapContext.strokeRect(bestCol * size + 1, bestRow * size + 1, size - 2, size - 2);
+      mapContext.lineWidth = 1;
+      const east = (bestCol - 25) * 20, north = (25 - bestRow) * 20;
+      $('map-position').textContent = `Most likely position: ${east} cm east, ${north} cm north of start (${(bestProbability * 100).toFixed(1)}%).`;
     }
     function armScanTimeout(s) {
       clearTimeout(s.scanTimeout);
