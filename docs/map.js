@@ -26,25 +26,27 @@ class ProbabilityMap {
       this.robot[row][col] = p;
     }
   }
-  move(command, seconds, speed, turnRate) {
-    if (!seconds || !command || command === 'STOP') return;
-    const moves = { FWD: [1, 0], BACK: [-1, 0], LEFT: [0, -1], RIGHT: [0, 1],
-      HALFLEFT: [1, -0.5], HALFRIGHT: [1, 0.5] };
+  move(command) {
+    // Each command is one calibrated action, independent of elapsed time.
+    // Translation is in cells (20 cm); heading changes are in 45° bins.
+    const moves = { FWD: [1, 0], BACK: [-1, 0], LEFT: [0, -2], RIGHT: [0, 2],
+      HALFLEFT: [0, -1], HALFRIGHT: [0, 1] };
     if (!moves[command]) return;
     const [forward, turn] = moves[command];
     const next = new Float64Array(this.pose.length);
-    // Linear interpolation spreads mass between cells and headings instead of
-    // rounding a small movement away. A little random drift models imperfect
-    // speed/course. Probability that reaches the map edge stays at the edge.
-    const drift = Math.min(0.2, 0.10 * seconds);
-    const headingDrift = Math.min(0.2, 0.06 * seconds);
-    const headingChange = turn * turnRate * seconds / 45;
+    // Interpolation handles diagonal travel without discarding probability.
+    // Each action also has a small chance of position and heading error. These
+    // probabilities compound over multiple commands. At the map boundary,
+    // mass is retained at the edge rather than silently disappearing.
+    const drift = forward ? 0.10 : 0.02;
+    const headingDrift = 0.06;
+    const headingChange = turn;
     for (let row = 0; row < this.size; row++) for (let col = 0; col < this.size; col++) {
       for (let h = 0; h < this.headings; h++) {
         const p = this.pose[this.index(row, col, h)];
         if (!p) continue;
-        const angle = (h * 45 + turn * turnRate * seconds / 2) * Math.PI / 180;
-        const distance = forward * speed * seconds / this.cellCm;
+        const angle = h * Math.PI / 4;
+        const distance = forward;
         const y = row - Math.cos(angle) * distance, x = col + Math.sin(angle) * distance;
         const y0 = Math.floor(y), x0 = Math.floor(x), yf = y - y0, xf = x - x0;
         const targetH = ((h + headingChange) % 8 + 8) % 8;
