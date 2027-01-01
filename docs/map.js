@@ -18,6 +18,7 @@ class ProbabilityMap {
     this.landmarks = []; // Stable IDs and their last known state, not new sensors.
     this.nextLandmarkId = 1;
     this.sightings = this.grid(0);
+    this.closeSightings = this.grid(0);
     this.history = [];
     this.visits = [{ row: 25, col: 25, probability: 1, sequence: 0 }];
     this.lastLoop = null;
@@ -25,7 +26,7 @@ class ProbabilityMap {
   snapshot() {
     return { version: 1, pose: Array.from(this.pose), obstacles: this.obstacles,
       landmarks: this.landmarks, nextLandmarkId: this.nextLandmarkId,
-      sightings: this.sightings, history: this.history, visits: this.visits };
+      sightings: this.sightings, closeSightings: this.closeSightings, history: this.history, visits: this.visits };
   }
   static restore(data) {
     // Local storage can be stale or damaged; don't trust it as a valid model.
@@ -36,6 +37,7 @@ class ProbabilityMap {
         !data.pose.every(p => Number.isFinite(p) && p >= 0 && p <= 1) ||
         !validGrid(data.obstacles, p => Number.isFinite(p) && p > 0 && p < 1) ||
         !validGrid(data.sightings, n => Number.isInteger(n) && n >= 0) ||
+        (data.closeSightings !== undefined && !validGrid(data.closeSightings, n => Number.isInteger(n) && n >= 0)) ||
         !Array.isArray(data.landmarks) || !Array.isArray(data.history) || !Array.isArray(data.visits)) return null;
     const total = data.pose.reduce((a, b) => a + b, 0);
     if (Math.abs(total - 1) > 1e-6) return null;
@@ -49,6 +51,8 @@ class ProbabilityMap {
     map.pose = Float64Array.from(data.pose);
     map.obstacles = data.obstacles;
     map.sightings = data.sightings;
+    // Snapshots made before range-sensitive landmarks have no close streaks.
+    if (data.closeSightings) map.closeSightings = data.closeSightings;
     map.landmarks = data.landmarks;
     map.nextLandmarkId = data.nextLandmarkId;
     map.history = data.history;
@@ -266,9 +270,11 @@ class ProbabilityMap {
       }
       readings.forEach((reading, direction) => this.ray(row, col, (h + direction * 2) % 8, reading, (r, c, hit) => {
         const occupied = this.obstacles[r][c];
-        // A sensor is deliberately imperfect: P(observation | matching cell)
-        // is 0.7, versus 0.3 for a contradictory cell.
-        sum += Math.log(hit ? 0.3 + 0.4 * occupied : 0.7 - 0.4 * occupied);
+        // Close hits (at most two 20 cm cells) are given a stronger but still
+        // imperfect likelihood than distant hits. These 0.82 / 0.70 values
+        // are tuning assumptions, not measured JoyCar sensor accuracies.
+        const hitReliability = reading > 0 && reading <= 2 * this.cellCm ? 0.82 : 0.70;
+        sum += Math.log(hit ? (1 - hitReliability) + (2 * hitReliability - 1) * occupied : 0.7 - 0.4 * occupied);
         count++;
       }));
       scores[i] = Math.log(prior) + (count ? 4 * sum / count : 0);
@@ -290,15 +296,19 @@ class ProbabilityMap {
     // Accumulate the probability that each cell was traversed or was a hit
     // across ALL possible poses. Fractional log-odds evidence prevents a
     // diffuse robot location from being treated as a certain measurement.
-    const free = this.grid(0), hit = this.grid(0);
+    const free = this.grid(0), hit = this.grid(0), closeHit = this.grid(0);
     for (let row = 0; row < this.size; row++) for (let col = 0; col < this.size; col++) for (let h = 0; h < 8; h++) {
       const p = this.pose[this.index(row, col, h)];
       if (!p) continue;
       readings.forEach((reading, direction) => this.ray(row, col, (h + direction * 2) % 8, reading, (r, c, occupied) => {
         (occupied ? hit : free)[r][c] += p;
+        if (occupied && reading <= 2 * this.cellCm) closeHit[r][c] += p;
       }));
     }
     const evidence = Math.log(0.7 / 0.3);
+    // Log odds let independent pieces of evidence add. Only the occupied
+    // endpoint gets the close-range boost; free cells along the ray do not.
+    const closeEvidence = Math.log(0.82 / 0.18);
     for (let r = 0; r < this.size; r++) for (let c = 0; c < this.size; c++) {
       const old = this.obstacles[r][c];
       // A real room can change. Predict that a previously observed cell has
@@ -309,7 +319,8 @@ class ProbabilityMap {
       const observed = Math.min(1, hit[r][c] + free[r][c]);
       const previousOdds = Math.log(old / (1 - old));
       const predictedOdds = previousOdds * (1 - 0.35 * observed);
-      const logOdds = predictedOdds + evidence * (hit[r][c] - free[r][c]);
+      const logOdds = predictedOdds + evidence * (hit[r][c] - free[r][c]) +
+        (closeEvidence - evidence) * closeHit[r][c];
       // Bound the confidence, while retaining enough history to reject noise.
       this.obstacles[r][c] = 1 / (1 + Math.exp(-Math.max(-3, Math.min(3, logOdds))));
       // Promote persistent high-confidence hit cells to named landmarks. A
@@ -317,9 +328,16 @@ class ProbabilityMap {
       // reset the streak. Landmarks are retained as inactive if the map later
       // says the obstacle disappeared, rather than being treated as permanent.
       const landmark = existingLandmarkGrid[r][c];
-      if (hit[r][c] >= 0.1 && hit[r][c] > free[r][c] && this.obstacles[r][c] >= 0.65) this.sightings[r][c]++;
-      else if (free[r][c] > hit[r][c] + 0.05) this.sightings[r][c] = 0;
-      if (this.sightings[r][c] >= 3 && this.obstacles[r][c] >= 0.8) {
+      if (hit[r][c] >= 0.1 && hit[r][c] > free[r][c] && this.obstacles[r][c] >= 0.65) {
+        this.sightings[r][c]++;
+        // Require two separate close observations, not a single strong hit.
+        this.closeSightings[r][c] = closeHit[r][c] >= 0.1 ? this.closeSightings[r][c] + 1 : 0;
+      } else if (free[r][c] > hit[r][c] + 0.05) {
+        this.sightings[r][c] = 0;
+        this.closeSightings[r][c] = 0;
+      }
+      const established = this.closeSightings[r][c] >= 2 || this.sightings[r][c] >= 3;
+      if (established && this.obstacles[r][c] >= 0.8) {
         if (landmark) { landmark.active = true; landmark.probability = this.obstacles[r][c]; }
         else this.landmarks.push({ id: this.nextLandmarkId++, row: r, col: c, active: true, probability: this.obstacles[r][c] });
       } else if (landmark) {

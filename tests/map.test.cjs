@@ -33,8 +33,10 @@ test('movement and heading uncertainty spread observations without losing probab
 
 test('stable hits become landmarks and contradictory observations deactivate them', () => {
   const map = new ProbabilityMap();
-  scan(map, [30, 50, 0, 0], 2);
-  assert.equal(map.landmarks.length, 0, 'single or few hits do not establish landmarks');
+  scan(map, [30, 50, 0, 0], 1);
+  assert.equal(map.landmarks.length, 0, 'a single hit does not establish a landmark');
+  scan(map, [30, 50, 0, 0], 1);
+  assert.equal(map.activeLandmarks().length, 1, 'the nearby landmark is established sooner');
   scan(map, [30, 50, 0, 0], 4);
   const landmarks = map.activeLandmarks();
   assert.equal(landmarks.length, 2);
@@ -81,4 +83,35 @@ test('an interrupted scan leaves the four quarter-turn headings possible', () =>
   map.interruptedScan();
   for (const heading of [0, 2, 4, 6]) assert.equal(map.pose[map.index(25, 25, heading)], 0.25);
   assert.equal(map.robot[25][25], 1);
+});
+
+
+test('close hits up to 40 cm produce stronger evidence and establish landmarks sooner', () => {
+  const close = new ProbabilityMap();
+  const far = new ProbabilityMap();
+  scan(close, [40, 0, 0, 0], 1);
+  scan(far, [41, 0, 0, 0], 1);
+  assert.ok(close.obstacles[23][25] > far.obstacles[22][25], 'a close hit has greater occupancy probability');
+  assert.equal(close.activeLandmarks().length, 0, 'one close observation is insufficient');
+  scan(close, [40, 0, 0, 0], 1);
+  scan(far, [41, 0, 0, 0], 1);
+  assert.equal(close.activeLandmarks().length, 1, 'two close hits establish a landmark');
+  assert.equal(far.activeLandmarks().length, 0, 'two distant hits do not establish a landmark');
+  scan(far, [41, 0, 0, 0], 1);
+  assert.equal(far.activeLandmarks().length, 1, 'three distant hits can establish a landmark');
+  scan(close, [0, 0, 0, 0], 6);
+  assert.equal(close.activeLandmarks().length, 0, 'later clear observations can remove a close landmark');
+});
+
+test('close observation streaks persist and older saved maps still load', () => {
+  const map = new ProbabilityMap();
+  scan(map, [20, 0, 0, 0], 1);
+  const snapshot = JSON.parse(JSON.stringify(map.snapshot()));
+  const restored = ProbabilityMap.restore(snapshot);
+  scan(restored, [20, 0, 0, 0], 1);
+  assert.equal(restored.activeLandmarks().length, 1);
+  delete snapshot.closeSightings;
+  const old = ProbabilityMap.restore(snapshot);
+  assert.ok(old);
+  assert.equal(old.closeSightings[24][25], 0);
 });

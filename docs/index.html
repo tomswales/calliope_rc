@@ -330,7 +330,7 @@
       <p class="hint">50 × 50 cells, each 20 × 20 cm. The robot starts in the center facing up; the map covers 10 × 10 m.</p>
       <canvas id="map" class="map-canvas" width="600" height="600" role="img" aria-label="Estimated robot and obstacle probability map"></canvas>
       <div class="map-key"><span style="--key:#e8edef">Unknown</span><span style="--key:#b2dbc9">More likely clear</span><span style="--key:#d45c4f">More likely occupied</span><span style="--key:#2460dc">Robot probability</span><span style="--key:#6d3191">Stored landmark</span></div>
-      <p class="hint">Stronger color means greater confidence. Blue squares overlay the obstacle colors; a larger blue square means a higher robot probability. The outline marks the most likely cell. Sonar updates only its four narrow rays; newer observations can gradually replace older evidence.</p>
+      <p class="hint">Stronger color means greater confidence. Blue squares overlay the obstacle colors; a larger blue square means a higher robot probability. The outline marks the most likely cell. Sonar updates only its four narrow rays; hits within 40 cm carry more weight and can become landmarks sooner. Newer observations can gradually replace older evidence.</p>
       <div class="map-settings">
         <button id="map-check" type="button" disabled>Check possible revisit</button>
         <button id="map-reset" type="button">Reset map and history</button>
@@ -384,7 +384,7 @@
         UART in normal mode.</p>
     </details>
   </main>
-  <script src="map.js?v=4"></script>
+  <script src="map.js?v=5"></script>
   <script type="text/javascript">
     'use strict';
     const $ = id => document.getElementById(id);
