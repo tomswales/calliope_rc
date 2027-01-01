@@ -15,6 +15,48 @@ class ProbabilityMap {
     this.pose = new Float64Array(this.size * this.size * this.headings);
     this.pose[this.index(25, 25, 0)] = 1;
     this.robot[25][25] = 1;
+    this.landmarks = []; // Stable IDs and their last known state, not new sensors.
+    this.nextLandmarkId = 1;
+    this.sightings = this.grid(0);
+    this.history = [];
+    this.visits = [{ row: 25, col: 25, probability: 1, sequence: 0 }];
+    this.lastLoop = null;
+  }
+  snapshot() {
+    return { version: 1, pose: Array.from(this.pose), obstacles: this.obstacles,
+      landmarks: this.landmarks, nextLandmarkId: this.nextLandmarkId,
+      sightings: this.sightings, history: this.history, visits: this.visits };
+  }
+  static restore(data) {
+    // Local storage can be stale or damaged; don't trust it as a valid model.
+    const map = new ProbabilityMap();
+    const validGrid = (grid, test) => Array.isArray(grid) && grid.length === 50 && grid.every(row =>
+      Array.isArray(row) && row.length === 50 && row.every(test));
+    if (!data || data.version !== 1 || !Array.isArray(data.pose) || data.pose.length !== map.pose.length ||
+        !data.pose.every(p => Number.isFinite(p) && p >= 0 && p <= 1) ||
+        !validGrid(data.obstacles, p => Number.isFinite(p) && p > 0 && p < 1) ||
+        !validGrid(data.sightings, n => Number.isInteger(n) && n >= 0) ||
+        !Array.isArray(data.landmarks) || !Array.isArray(data.history) || !Array.isArray(data.visits)) return null;
+    const total = data.pose.reduce((a, b) => a + b, 0);
+    if (Math.abs(total - 1) > 1e-6) return null;
+    const validCell = x => Number.isInteger(x) && x >= 0 && x < 50;
+    if (!data.landmarks.every(x => x && Number.isInteger(x.id) && validCell(x.row) && validCell(x.col) &&
+        typeof x.active === 'boolean' && Number.isFinite(x.probability)) ||
+        !Number.isInteger(data.nextLandmarkId) || data.nextLandmarkId < 1 ||
+        !data.visits.every(v => v && validCell(v.row) && validCell(v.col) && Number.isFinite(v.probability) && Number.isInteger(v.sequence)) ||
+        !data.history.every(e => e && typeof e.command === 'string' && Number.isFinite(e.timestamp) &&
+          ['pending', 'confirmed', 'rejected', 'uncertain'].includes(e.status))) return null;
+    map.pose = Float64Array.from(data.pose);
+    map.obstacles = data.obstacles;
+    map.sightings = data.sightings;
+    map.landmarks = data.landmarks;
+    map.nextLandmarkId = data.nextLandmarkId;
+    map.history = data.history;
+    // A reload cannot establish whether an unacknowledged command ran.
+    for (const entry of map.history) if (entry.status === 'pending') map.finishCommand(entry, 'uncertain');
+    map.visits = data.visits;
+    map.marginalize();
+    return map;
   }
   grid(value) { return Array.from({ length: this.size }, () => Array(this.size).fill(value)); }
   index(row, col, heading) { return (row * this.size + col) * this.headings + heading; }
@@ -25,6 +67,78 @@ class ProbabilityMap {
       for (let h = 0; h < this.headings; h++) p += this.pose[this.index(row, col, h)];
       this.robot[row][col] = p;
     }
+  }
+  mostLikelyPosition() {
+    let result = { row: 0, col: 0, probability: -1 };
+    for (let row = 0; row < this.size; row++) for (let col = 0; col < this.size; col++) {
+      if (this.robot[row][col] > result.probability) result = { row, col, probability: this.robot[row][col] };
+    }
+    return result;
+  }
+  startCommand(command) {
+    // This records what the controller asked for, not measured wheel travel.
+    const entry = { command, timestamp: Date.now(), status: 'pending' };
+    this.history.push(entry);
+    return entry;
+  }
+  finishCommand(entry, status) {
+    if (!entry) return;
+    if (status === 'uncertain' && entry.status === 'pending' && entry.command !== 'STOP') {
+      // A lost acknowledgement leaves two plausible outcomes: the action ran
+      // or it didn't. Preserve both rather than silently assuming no motion.
+      const before = this.pose.slice();
+      this.move(entry.command);
+      for (let i = 0; i < this.pose.length; i++) this.pose[i] = (before[i] + this.pose[i]) / 2;
+      this.marginalize();
+    }
+    entry.status = status;
+    if (status === 'confirmed' && entry.command !== 'STOP') {
+      const position = this.mostLikelyPosition();
+      entry.position = position;
+      this.visits.push({ ...position, sequence: this.visits.length });
+    }
+  }
+  revisitCandidate() {
+    // History is a coarse index for finding a possible loop, not a second
+    // independent position sensor. Never add it to the pose probability.
+    // Ignore the last action and imprecise historical modes.
+    let best = null;
+    for (const visit of this.visits) {
+      if (this.visits.length - 1 - visit.sequence < 2 || visit.probability < 0.1) continue;
+      let near = 0;
+      for (let r = Math.max(0, visit.row - 1); r <= Math.min(this.size - 1, visit.row + 1); r++)
+        for (let c = Math.max(0, visit.col - 1); c <= Math.min(this.size - 1, visit.col + 1); c++) near += this.robot[r][c];
+      if (near >= 0.15 && (!best || near * visit.probability > best.near * best.visit.probability)) best = { visit, near };
+    }
+    return best;
+  }
+  activeLandmarks() { return this.landmarks.filter(item => item.active); }
+  landmarkMatches(row, col, heading, readings, landmarkGrid) {
+    // Associate each positive sonar endpoint with its nearest stored landmark,
+    // within one cell. Distinct IDs are required; two rays cannot count the
+    // same object twice. This is a coarse, deliberately ambiguous association.
+    const found = new Set();
+    let sum = 0, count = 0;
+    readings.forEach((reading, direction) => {
+      if (!reading) return;
+      let endpoint = null;
+      this.ray(row, col, (heading + direction * 2) % 8, reading, (r, c, hit) => { if (hit) endpoint = [r, c]; });
+      if (!endpoint) return;
+      let nearest = null, distance = Infinity;
+      for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+        const rr = endpoint[0] + dr, cc = endpoint[1] + dc;
+        if (rr < 0 || rr >= this.size || cc < 0 || cc >= this.size) continue;
+        const landmark = landmarkGrid[rr][cc];
+        const d = Math.abs(dr) + Math.abs(dc);
+        if (landmark && d < distance) { nearest = landmark; distance = d; }
+      }
+      // Misses still contribute: a mismatching scan can lower a hypothesis.
+      // Bound likelihoods to avoid false certainty from noisy sonar.
+      sum += Math.log(nearest ? (distance === 0 ? 0.85 : 0.65) : 0.25);
+      count++;
+      if (nearest) found.add(nearest.id);
+    });
+    return { distinct: found.size, score: count ? sum * 2 / count : 0 };
   }
   move(command) {
     // Each command is one calibrated action, independent of elapsed time.
@@ -68,6 +182,18 @@ class ProbabilityMap {
     this.pose = next;
     this.marginalize();
   }
+  interruptedScan() {
+    // A disconnected scan could have stopped at any quarter-turn. Keep all
+    // four possibilities instead of pretending the robot returned to north.
+    const next = new Float64Array(this.pose.length);
+    for (let row = 0; row < this.size; row++) for (let col = 0; col < this.size; col++) for (let h = 0; h < 8; h++) {
+      const p = this.pose[this.index(row, col, h)];
+      for (const turn of [0, 2, 4, 6]) next[this.index(row, col, (h + turn) % 8)] += p / 4;
+    }
+    this.pose = next;
+    this.lastLoop = null;
+    this.marginalize();
+  }
   finishScan() {
     // Four nominal quarter-turns should return the robot to its original
     // heading, but motor variation can leave it pointing slightly off course.
@@ -102,14 +228,42 @@ class ProbabilityMap {
     for (const cell of cells) visit(cell.r, cell.c, cell.occupied);
   }
   scan(readings) {
-    // First use the previous map as a weak likelihood for each possible pose.
-    // Averaging log-likelihood over the ray avoids overconfidence in long rays.
+    // A potential loop closure is checked against landmarks saved BEFORE this
+    // scan. Require at least two distinct associations and substantial prior
+    // mass near a past visit. This is not a pose-graph optimizer: correlations
+    // between this map and earlier poses are not represented, so the result is
+    // deliberately weak and should be regarded as an approximate estimate.
+    const candidate = this.revisitCandidate();
+    const landmarks = this.activeLandmarks();
+    const landmarkGrid = this.grid(null), existingLandmarkGrid = this.grid(null);
+    for (const item of this.landmarks) existingLandmarkGrid[item.row][item.col] = item;
+    for (const item of landmarks) landmarkGrid[item.row][item.col] = item;
+    let matchingMass = 0;
+    if (candidate && landmarks.length >= 2 && readings.filter(n => n > 0).length >= 2) {
+      for (let row = Math.max(0, candidate.visit.row - 1); row <= Math.min(this.size - 1, candidate.visit.row + 1); row++)
+        for (let col = Math.max(0, candidate.visit.col - 1); col <= Math.min(this.size - 1, candidate.visit.col + 1); col++)
+          for (let h = 0; h < 8; h++) {
+            const p = this.pose[this.index(row, col, h)];
+            if (p && this.landmarkMatches(row, col, h, readings, landmarkGrid).distinct >= 2) matchingMass += p;
+          }
+    }
+    const loopMatched = matchingMass >= 0.05;
+    const priorPose = candidate && landmarks.length >= 2 && !loopMatched ? this.pose.slice() : null;
+    this.lastLoop = candidate ? { matched: loopMatched, matchingMass, visit: candidate.visit } : null;
+    // Use EITHER landmark endpoint likelihoods for a supported loop OR the
+    // ordinary occupancy likelihood, not both for the same measurements.
+    // This avoids counting one sonar scan twice in the pose update.
     const scores = new Float64Array(this.pose.length);
     let maxScore = -Infinity;
     for (let row = 0; row < this.size; row++) for (let col = 0; col < this.size; col++) for (let h = 0; h < 8; h++) {
       const i = this.index(row, col, h), prior = this.pose[i];
       if (!prior) continue;
       let sum = 0, count = 0;
+      if (loopMatched) {
+        scores[i] = Math.log(prior) + this.landmarkMatches(row, col, h, readings, landmarkGrid).score;
+        maxScore = Math.max(maxScore, scores[i]);
+        continue;
+      }
       readings.forEach((reading, direction) => this.ray(row, col, (h + direction * 2) % 8, reading, (r, c, hit) => {
         const occupied = this.obstacles[r][c];
         // A sensor is deliberately imperfect: P(observation | matching cell)
@@ -125,7 +279,12 @@ class ProbabilityMap {
       this.pose[i] = Math.exp(scores[i] - maxScore);
       total += this.pose[i];
     }
-    for (let i = 0; i < this.pose.length; i++) this.pose[i] /= total;
+    for (let i = 0; i < this.pose.length; i++) {
+      const posterior = this.pose[i] / total;
+      // An unconfirmed revisit is ambiguous, not proof of being somewhere
+      // else. Temper the update to avoid overconfidence from a weak match.
+      this.pose[i] = priorPose ? 0.5 * priorPose[i] + 0.5 * posterior : posterior;
+    }
     this.marginalize();
 
     // Accumulate the probability that each cell was traversed or was a hit
@@ -142,9 +301,31 @@ class ProbabilityMap {
     const evidence = Math.log(0.7 / 0.3);
     for (let r = 0; r < this.size; r++) for (let c = 0; c < this.size; c++) {
       const old = this.obstacles[r][c];
-      const logOdds = Math.log(old / (1 - old)) + evidence * (hit[r][c] - free[r][c]);
-      // Clamping avoids numerical certainty and allows later scans to correct it.
-      this.obstacles[r][c] = 1 / (1 + Math.exp(-Math.max(-5, Math.min(5, logOdds))));
+      // A real room can change. Predict that a previously observed cell has
+      // a small chance of changing before applying new evidence. Weight that
+      // forgetting by the probability this scan actually observed the cell,
+      // so unexplored parts of the map do not fade merely as time passes.
+      // Without this step, old log odds can overwhelm many later observations.
+      const observed = Math.min(1, hit[r][c] + free[r][c]);
+      const previousOdds = Math.log(old / (1 - old));
+      const predictedOdds = previousOdds * (1 - 0.35 * observed);
+      const logOdds = predictedOdds + evidence * (hit[r][c] - free[r][c]);
+      // Bound the confidence, while retaining enough history to reject noise.
+      this.obstacles[r][c] = 1 / (1 + Math.exp(-Math.max(-3, Math.min(3, logOdds))));
+      // Promote persistent high-confidence hit cells to named landmarks. A
+      // single sonar return is not enough; contradictory free observations
+      // reset the streak. Landmarks are retained as inactive if the map later
+      // says the obstacle disappeared, rather than being treated as permanent.
+      const landmark = existingLandmarkGrid[r][c];
+      if (hit[r][c] >= 0.1 && hit[r][c] > free[r][c] && this.obstacles[r][c] >= 0.65) this.sightings[r][c]++;
+      else if (free[r][c] > hit[r][c] + 0.05) this.sightings[r][c] = 0;
+      if (this.sightings[r][c] >= 3 && this.obstacles[r][c] >= 0.8) {
+        if (landmark) { landmark.active = true; landmark.probability = this.obstacles[r][c]; }
+        else this.landmarks.push({ id: this.nextLandmarkId++, row: r, col: c, active: true, probability: this.obstacles[r][c] });
+      } else if (landmark) {
+        landmark.probability = this.obstacles[r][c];
+        if (this.obstacles[r][c] < 0.35) landmark.active = false;
+      }
     }
   }
 }

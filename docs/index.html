@@ -329,14 +329,26 @@
       <h2>Estimated map</h2>
       <p class="hint">50 × 50 cells, each 20 × 20 cm. The robot starts in the center facing up; the map covers 10 × 10 m.</p>
       <canvas id="map" class="map-canvas" width="600" height="600" role="img" aria-label="Estimated robot and obstacle probability map"></canvas>
-      <div class="map-key"><span style="--key:#e8edef">Unknown</span><span style="--key:#b2dbc9">More likely clear</span><span style="--key:#d45c4f">More likely occupied</span><span style="--key:#2460dc">Robot probability</span></div>
-      <p class="hint">Stronger color means greater confidence. Blue squares overlay the obstacle colors; a larger blue square means a higher robot probability. The outline marks the most likely cell. Sonar updates only its four narrow rays.</p>
+      <div class="map-key"><span style="--key:#e8edef">Unknown</span><span style="--key:#b2dbc9">More likely clear</span><span style="--key:#d45c4f">More likely occupied</span><span style="--key:#2460dc">Robot probability</span><span style="--key:#6d3191">Stored landmark</span></div>
+      <p class="hint">Stronger color means greater confidence. Blue squares overlay the obstacle colors; a larger blue square means a higher robot probability. The outline marks the most likely cell. Sonar updates only its four narrow rays; newer observations can gradually replace older evidence.</p>
       <div class="map-settings">
-        <button id="map-reset" type="button">Reset map</button>
+        <button id="map-check" type="button" disabled>Check possible revisit</button>
+        <button id="map-reset" type="button">Reset map and history</button>
       </div>
       <p class="hint">Each forward or reverse command is estimated as 20 cm; left and right as 90° turns, and half-left and half-right as 45° turns. Each command adds uncertainty; no wheel feedback is available. The scan assumes four accurate quarter-turns; a zero reading is treated as no echo within 3 m, although it may also indicate a sensor error.</p>
       <p id="map-position" class="hint" aria-live="polite"></p>
+      <p id="map-loop" class="hint" aria-live="polite"></p>
+      <p id="map-storage" class="hint"></p>
       <p id="map-status" class="hint" aria-live="polite">Ready for a scan.</p>
+      <details>
+        <summary>Stored landmarks</summary>
+        <pre id="landmark-list"></pre>
+      </details>
+      <details>
+        <summary>Move command history</summary>
+        <p class="hint">Acknowledgements show what the firmware completed, not measured wheel travel. Resetting the map also clears this history.</p>
+        <pre id="move-history"></pre>
+      </details>
     </section>
     <section>
       <h2>Drive controls</h2>
@@ -354,7 +366,7 @@
         <button type="button" data-command="SCAN" disabled>Scan</button>
         <span aria-hidden="true"></span>
       </div>
-      <div class="hint">Click a direction to send its command. Click Stop to stop.</div>
+      <div class="hint">Commands are sent one at a time and controls unlock when the robot replies. Stop cannot interrupt an action already in progress.</div>
       <div class="strip"><small>Last received</small>
         <div id="last" aria-live="polite">—</div>
       </div>
@@ -372,7 +384,7 @@
         UART in normal mode.</p>
     </details>
   </main>
-  <script src="map.js?v=2"></script>
+  <script src="map.js?v=4"></script>
   <script type="text/javascript">
     'use strict';
     const $ = id => document.getElementById(id);
@@ -392,11 +404,31 @@
     const encoder = new TextEncoder();
     const driveButtons = document.querySelectorAll('.direction-pad button');
     let current = null;
+    const mapStorageKey = 'calliope-probability-map-v1';
+    let restored = false;
     let probabilityMap = new ProbabilityMap();
+    try {
+      const saved = localStorage.getItem(mapStorageKey);
+      if (saved) {
+        const model = ProbabilityMap.restore(JSON.parse(saved));
+        if (model) { probabilityMap = model; restored = true; }
+      }
+    } catch (e) { /* The controller still works if browser storage is blocked. */ }
     const mapContext = $('map').getContext('2d');
 
+    function persistMap() {
+      try {
+        localStorage.setItem(mapStorageKey, JSON.stringify(probabilityMap.snapshot()));
+        $('map-storage').textContent = restored
+          ? 'Restored from this browser. Reset if the robot moved while disconnected.'
+          : 'Map, landmarks and command history are saved in this browser.';
+      } catch (e) {
+        $('map-storage').textContent = 'Browser storage unavailable; map and history last only until this page closes.';
+      }
+    }
     function drawMap() {
       const size = 12;
+      const landmarkCells = new Set(probabilityMap.activeLandmarks().map(item => item.row * 50 + item.col));
       let bestRow = 0, bestCol = 0, bestProbability = -1;
       for (let r = 0; r < 50; r++) for (let c = 0; c < 50; c++) {
         const occupancy = probabilityMap.obstacles[r][c];
@@ -408,6 +440,10 @@
         mapContext.fillRect(c * size, r * size, size, size);
         mapContext.strokeStyle = 'rgba(80, 110, 120, .18)';
         mapContext.strokeRect(c * size + 0.5, r * size + 0.5, size, size);
+        if (landmarkCells.has(r * 50 + c)) {
+          mapContext.fillStyle = '#6d3191';
+          mapContext.fillRect(c * size + 4, r * size + 4, 4, 4);
+        }
         const robot = probabilityMap.robot[r][c];
         if (robot > bestProbability) {
           bestProbability = robot; bestRow = r; bestCol = c;
@@ -427,13 +463,28 @@
       mapContext.lineWidth = 1;
       const east = (bestCol - 25) * 20, north = (25 - bestRow) * 20;
       $('map-position').textContent = `Most likely position: ${east} cm east, ${north} cm north of start (${(bestProbability * 100).toFixed(1)}%).`;
+      const active = probabilityMap.activeLandmarks();
+      const candidate = probabilityMap.revisitCandidate();
+      const last = probabilityMap.lastLoop;
+      $('map-loop').textContent = last
+        ? (last.matched ? 'Revisit scan matched at least two stored landmarks; position confidence was updated.' : 'Revisit scan did not give a clear landmark match; location remains uncertain.')
+        : candidate ? `Possible revisit (${(candidate.near * 100).toFixed(0)}% probability near an earlier position). ${active.length >= 2 ? 'Use Check possible revisit to scan.' : 'At least two stored landmarks are needed for a check.'}`
+        : 'No possible revisit identified yet.';
+      $('landmark-list').textContent = probabilityMap.landmarks.length ? probabilityMap.landmarks.map(item =>
+        `#${item.id}: ${(item.col - 25) * 20} cm east, ${(25 - item.row) * 20} cm north · ${item.active ? 'active' : 'inactive'} · ${(item.probability * 100).toFixed(0)}% occupied`
+      ).join('\n') : 'No landmarks stored yet. Repeated consistent scans can establish them.';
+      $('move-history').textContent = probabilityMap.history.length ? probabilityMap.history.map((item, i) =>
+        `${i + 1}. ${new Date(item.timestamp).toLocaleString()} · ${item.command} · ${item.status}${item.position ? ` · ${(item.position.col - 25) * 20} cm east, ${(25 - item.position.row) * 20} cm north (${(item.position.probability * 100).toFixed(1)}%)` : ''}`
+      ).join('\n') : 'No movement commands recorded.';
+      $('map-check').disabled = !current?.ready || !!current.busy || !!current.scanning || !candidate || active.length < 2;
     }
     function armScanTimeout(s) {
       clearTimeout(s.scanTimeout);
       s.scanTimeout = setTimeout(() => {
-        s.scanning = false; s.scan = null;
+        if (current !== s) return;
+        s.scan = null;
         $('map-status').textContent = 'Scan timed out; incomplete data ignored.';
-        update();
+        end(s, 'Scan timed out.', 'Reconnect before sending another command.', true);
       }, 15000);
     }
     function scanMessage(s, msg) {
@@ -448,6 +499,8 @@
         if (s.scan && s.scan.every(n => n !== null)) {
           probabilityMap.scan(s.scan);
           probabilityMap.finishScan();
+          s.scanComplete = true;
+          persistMap();
           drawMap();
           $('map-status').textContent = 'Scan applied: front, right, rear and left.';
         } else $('map-status').textContent = 'Incomplete scan ignored.';
@@ -456,12 +509,18 @@
         update();
       } else if (s.scan) {
         const match = /^([0-3]):\s*(\d+)$/.exec(msg);
-        if (match && Number(match[2]) <= 300) s.scan[Number(match[1])] = Number(match[2]);
+        if (match && Number(match[2]) <= 300) {
+          s.scan[Number(match[1])] = Number(match[2]);
+          armScanTimeout(s); // Timeout measures silence, not total scan duration.
+        }
       }
     }
     drawMap();
+    persistMap();
     $('map-reset').onclick = () => {
       probabilityMap = new ProbabilityMap();
+      restored = false;
+      persistMap();
       drawMap();
       $('map-status').textContent = 'Map reset; robot is centered facing up.';
     };
@@ -483,9 +542,10 @@
       $('stop').disabled = !s?.device;
       $('stop').textContent = s?.waiting ? 'Finish setup' : s && !s.ready ? 'Cancel' : 'Disconnect';
       for (const button of driveButtons) {
-        button.disabled = !s?.ready || ((s.busy || s.scanning) && button.dataset.command !== 'STOP');
+        button.disabled = !s?.ready || !!s.busy || !!s.scanning;
       }
-      $('map-reset').disabled = !!s?.scanning;
+      $('map-reset').disabled = !!s?.busy || !!s?.scanning;
+      $('map-check').disabled = !s?.ready || !!s.busy || !!s.scanning || !probabilityMap.revisitCandidate() || probabilityMap.activeLandmarks().length < 2;
       $('diagnostics').textContent = [
         'Secure context: ' + isSecureContext, 'Web Bluetooth: ' + !!navigator.bluetooth,
         'Protocol: ' + location.protocol, 'Device: ' + (s?.device?.name || 'None'),
@@ -504,6 +564,22 @@
     function end(s, reason, hint, failed = false) {
       if (current !== s) return;
       current = null;
+      if (s.scanning) {
+        probabilityMap.interruptedScan();
+        s.scanning = false;
+        persistMap();
+        drawMap();
+      }
+      if (s.commandEntry && s.commandEntry.status === 'pending') {
+        probabilityMap.finishCommand(s.commandEntry, 'uncertain');
+        s.commandEntry = null;
+        persistMap();
+        drawMap();
+      }
+      if (s.pending) {
+        $('map-status').textContent = 'Command outcome unknown; check the robot position before continuing.';
+        s.pending.finish('Connection closed before the robot confirmed the command');
+      }
       clearTimeout(s.scanTimeout);
       s.commands = [];
       clearInterval(s.interval);
@@ -581,6 +657,10 @@
         $('last').textContent = msg;
         log('RX ← ' + msg, 'rx');
         scanMessage(s, msg);
+        // GATT write completion only confirms delivery to the Bluetooth stack.
+        // OK is sent by the robot after it has finished the action.
+        if (s.pending && msg === 'OK') s.pending.finish(null);
+        else if (s.pending && (msg === 'BUSY' || msg.startsWith('ERR'))) s.pending.finish('Robot replied ' + msg);
       }
       if (s.buffer) $('last').textContent = s.buffer;
       if (s.buffer.length > 4096) {
@@ -630,46 +710,78 @@
         end(s, e.name + ' · ' + e.message, pair ? 'Check for a system pairing request. If already paired, reset and try Connect UART after your program starts.' : 'Check that your program is running and starts UART. If this Mac or phone is new, run Pair device first.', true);
       }
     }
-    // GATT writes are serialized; STOP remains available while a write is in flight.
+    // Only one command may be outstanding. In particular, sending STOP and
+    // SCAN back-to-back can make the firmware reject or defer the scan. Timed
+    // movements already stop themselves, so a scan needs no preceding STOP.
     async function sendCommand(command) {
       const s = current;
-      if (!s?.ready) return;
-      s.commands ||= [];
-      // Stop before a scan so its first reading is taken while stationary.
-      if (command === 'SCAN') s.commands.push('STOP');
-      s.commands.push(command);
-      if (s.busy) return;
+      if (!s?.ready || s.busy || s.scanning) return;
       s.busy = true;
+      s.scanComplete = false;
+      if (command !== 'SCAN') {
+        s.commandEntry = probabilityMap.startCommand(command);
+        persistMap();
+        drawMap();
+      }
+      if (command === 'SCAN') {
+        s.scanning = true;
+        $('map-status').textContent = 'Waiting for scan…';
+        armScanTimeout(s);
+      }
       update();
+      // Register the waiter before writing: notifications can precede the
+      // resolution of writeValueWithResponse(). Resolve with an error string
+      // instead of rejecting early while the write is still in flight.
+      const acknowledgement = new Promise(resolve => {
+        const timer = setTimeout(() => s.pending?.finish('Robot did not acknowledge ' + command), 45000);
+        s.pending = { finish(error) {
+          if (!s.pending) return;
+          clearTimeout(timer);
+          s.pending = null;
+          resolve(error);
+        } };
+      });
       try {
-        while (current === s && s.commands.length) {
-          const nextCommand = s.commands.shift();
-          const bytes = encoder.encode(nextCommand + '\n');
-          // Notifications may arrive before the write promise resolves.
-          if (nextCommand === 'SCAN') {
-            s.scanning = true;
-            $('map-status').textContent = 'Waiting for scan…';
-            armScanTimeout(s);
-            update();
+        await step(s, 'Writing ' + command, () => s.writer.writeValueWithResponse(encoder.encode(command + '\n')), 12);
+        if (current !== s) return;
+        log('TX → ' + command, 'tx');
+        const error = await acknowledgement;
+        if (current !== s) return;
+        if (error) {
+          if (s.commandEntry && (error === 'Robot replied BUSY' || error.startsWith('Robot replied ERR'))) {
+            probabilityMap.finishCommand(s.commandEntry, 'rejected');
+            s.commandEntry = null;
+            persistMap();
+            drawMap();
           }
-          await step(s, 'Writing ' + nextCommand, () => s.writer.writeValueWithResponse(bytes), 12);
-          if (current === s) {
-            // A successful UART write is our best available indication that
-            // an action was requested; it is not wheel or completion feedback.
-            if (['FWD', 'BACK', 'LEFT', 'RIGHT', 'HALFLEFT', 'HALFRIGHT'].includes(nextCommand)) {
-              probabilityMap.move(nextCommand);
-              drawMap();
-            }
-            log('TX → ' + nextCommand, 'tx');
-          }
+          throw new Error(error);
         }
+        if (command === 'SCAN' && !s.scanComplete) throw new Error('Robot acknowledged an incomplete scan');
+        if (['FWD', 'BACK', 'LEFT', 'RIGHT', 'HALFLEFT', 'HALFRIGHT'].includes(command)) {
+          probabilityMap.move(command);
+          probabilityMap.lastLoop = null;
+        }
+        if (s.commandEntry) {
+          probabilityMap.finishCommand(s.commandEntry, 'confirmed');
+          s.commandEntry = null;
+        }
+        persistMap();
+        drawMap();
       } catch (e) {
-        end(s, 'Write failed · ' + e.message, 'Reconnect before sending again.', true);
-      } finally { s.busy = false; update(); }
+        if (current === s) {
+          $('map-status').textContent = 'Command outcome unknown; check the robot position before continuing.';
+          end(s, 'Command failed · ' + e.message, 'Reconnect before sending another command.', true);
+        }
+      } finally {
+        s.pending?.finish('Command ended');
+        s.busy = false;
+        update();
+      }
     }
     for (const button of driveButtons) {
       button.addEventListener('click', () => sendCommand(button.dataset.command));
     }
+    $('map-check').onclick = () => sendCommand('SCAN');
     $('pair').onclick = () => start(true);
     $('connect').onclick = () => start(false);
     $('stop').onclick = () => {
